@@ -13,7 +13,7 @@
 //     TAC (8)  ·  serial (6)  ·  Luhn check digit (1)
 // The TAC (Type Allocation Code) identifies the model. We use 35630704, the TAC
 // behind the seed's D1 (356307042441013) — which is Teltonika's own documented
-// IMEI-handshake example — because the FMC130 is Dozr's device (user decision:
+// IMEI-handshake example — because the FMC130 is Kasper's device (user decision:
 // "fmc130 is our product"). So a generated IMEI is unmistakably the same product
 // line as the fixtures, just with a fresh serial.
 //
@@ -28,7 +28,7 @@
 // in keeping with the rest of the simulator (see scenarios.js).
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The FMC130 Type Allocation Code — see the header. Dozr's device; the same TAC
+// The FMC130 Type Allocation Code — see the header. Kasper's device; the same TAC
 // as the seed's D1 and Teltonika's documented example IMEI.
 export const FMC130_TAC = '35630704';
 
