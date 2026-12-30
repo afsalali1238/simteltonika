@@ -23,6 +23,8 @@ import {
   DEFAULT_SCENARIO,
   buildScenario,
   scenarioRecords,
+  selectRecordsForImei,
+  shiftRecordsToLiveTime,
   distanceMeters,
   HANDOVER_TS_MS,
   SITE_JEBEL_ALI,
@@ -205,4 +207,93 @@ test('distanceMeters is symmetric and grows with separation', () => {
   assert.ok(distanceMeters(a, c) > ab, 'further apart must measure further');
   // ~0.01 degree of latitude is ~1.1 km; a sanity band catches a unit mix-up.
   assert.ok(ab > 900 && ab < 1300, `0.01 deg lat measured ${ab} m`);
+});
+
+// ── Part C: Handover selection regression ────────────────────────────────────
+test('selectRecordsForImei collects all 22 handover records across both tracks', () => {
+  const built = buildScenario('handover');
+  const { records, matched } = selectRecordsForImei(built, '356307042441013');
+  assert.equal(matched, true);
+  assert.equal(records.length, 22);
+  assert.ok(records.some((r) => r.timestampMs < HANDOVER_TS_MS));
+  assert.ok(records.some((r) => r.timestampMs >= HANDOVER_TS_MS));
+  for (let i = 1; i < records.length; i++) {
+    assert.ok(records[i].timestampMs > records[i - 1].timestampMs);
+  }
+});
+
+// ── Part C1: Live-time shifting ──────────────────────────────────────────────
+test('shiftRecordsToLiveTime shifts start to current time while preserving intervals', () => {
+  const orig = buildScenario('after-hours').tracks[0].records;
+  const nowMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const shifted = shiftRecordsToLiveTime(orig, nowMs);
+  assert.equal(shifted.length, orig.length);
+  assert.equal(shifted[0].timestampMs, nowMs);
+  for (let i = 1; i < orig.length; i++) {
+    assert.equal(
+      shifted[i].timestampMs - shifted[i - 1].timestampMs,
+      orig[i].timestampMs - orig[i - 1].timestampMs,
+    );
+  }
+  assert.notEqual(orig[0].timestampMs, nowMs, 'must not mutate original records');
+  assert.deepEqual(shiftRecordsToLiveTime([], nowMs), []);
+});
+
+// ── Part C2: Fuel and RPM AVL fields (83, 84, 85, 89, 110) ───────────────────
+test('fuel and RPM fields use exact Teltonika sizes and only appear on CAN-programmed active tracks', () => {
+  const expectedSizes = new Map([
+    [IO.FUEL_CONSUMED, 4],
+    [IO.FUEL_LEVEL_LITERS, 2],
+    [IO.ENGINE_RPM, 2],
+    [IO.FUEL_LEVEL_PERCENT, 1],
+    [IO.FUEL_RATE, 2],
+  ]);
+
+  const day = buildScenario('day-cycle').tracks[0].records;
+  let prevConsumed = -1;
+  let prevLevel = Infinity;
+  let sawFuel = false;
+
+  for (const r of day) {
+    const ign = ioValue(r, IO.IGNITION);
+    for (const [id, size] of expectedSizes) {
+      const el = r.io.find((x) => x.id === id);
+      if (ign === 1) {
+        assert.ok(el, `expected AVL ${id} when ignition is on`);
+        assert.equal(el.size, size, `AVL ${id} byte size`);
+      } else {
+        assert.equal(el, undefined, `AVL ${id} must be omitted when ignition is off`);
+      }
+    }
+    if (ign === 1) {
+      sawFuel = true;
+      const consumed = ioValue(r, IO.FUEL_CONSUMED);
+      const level = ioValue(r, IO.FUEL_LEVEL_LITERS);
+      const pct = ioValue(r, IO.FUEL_LEVEL_PERCENT);
+      const rpm = ioValue(r, IO.ENGINE_RPM);
+      const rate = ioValue(r, IO.FUEL_RATE);
+      assert.ok(consumed >= prevConsumed, 'fuel consumed must not decrease');
+      assert.ok(level <= prevLevel, 'fuel level must not increase');
+      assert.ok(pct >= 0 && pct <= 100, `fuel % out of range: ${pct}`);
+      assert.ok(rpm >= 600 && rpm <= 3000, `RPM out of range: ${rpm}`);
+      assert.ok(rate > 0, `fuel rate should be > 0 while running, got ${rate}`);
+      prevConsumed = consumed;
+      prevLevel = level;
+    }
+  }
+  assert.ok(sawFuel);
+
+  // Non-CAN / unprogrammed tracks must NOT emit fuel/RPM fields
+  const nonFuelTracks = [
+    ...buildScenario('yard-idle').tracks,
+    ...buildScenario('ecu-counted-only').tracks,
+    buildScenario('handover').tracks[1], // Generator Y has no CAN programNumber
+  ];
+  for (const track of nonFuelTracks) {
+    for (const r of track.records) {
+      for (const id of expectedSizes.keys()) {
+        assert.equal(ioValue(r, id), undefined, `${track.label} must not emit AVL ${id}`);
+      }
+    }
+  }
 });

@@ -27,7 +27,14 @@ import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { loadConfig } from '../device-config.js';
 import { BufferedDevice } from '../buffered-device.js';
-import { buildScenario, SCENARIOS, SCENARIO_NAMES, scenarioRecords } from '../scenarios.js';
+import {
+  buildScenario,
+  SCENARIOS,
+  SCENARIO_NAMES,
+  scenarioRecords,
+  selectRecordsForImei,
+  shiftRecordsToLiveTime,
+} from '../scenarios.js';
 
 const DEFAULT_CONF = 'device.conf';
 
@@ -152,12 +159,16 @@ const PAGE = `<!doctype html>
       </select>
     </div>
     <div>
-      <label>&nbsp;</label>
-      <div style="display:flex; gap:8px;">
-        <button id="run">▶ run</button>
-        <button id="stop" disabled>■ stop</button>
-      </div>
+      <label>timestamps</label>
+      <select id="liveTime">
+        <option value="historical">historical scenario timestamps</option>
+        <option value="live">live time (shift to now)</option>
+      </select>
     </div>
+  </div>
+  <div style="display:flex; gap:8px; margin-top:12px;">
+    <button id="run">▶ run</button>
+    <button id="stop" disabled>■ stop</button>
   </div>
 </fieldset>
 
@@ -228,6 +239,7 @@ document.getElementById('run').addEventListener('click', async () => {
     codec: codec.value,
     scenario: scenario.value,
     pace: pace.value,
+    liveTime: liveTime.value === 'live',
   };
 
   es = new EventSource('/events');
@@ -271,7 +283,7 @@ export async function panel(argv) {
   }
   const log = (cls, text) => broadcast('log', { cls, text });
 
-  async function runScenario({ host, port, imei, codec, scenario, pace }) {
+  async function runScenario({ host, port, imei, codec, scenario, pace, liveTime }) {
     if (running) throw new Error('a run is already in progress — stop it first');
     if (!SCENARIO_NAMES.includes(scenario)) throw new Error(`unknown scenario \`${scenario}\``);
     running = true;
@@ -279,15 +291,16 @@ export async function panel(argv) {
 
     try {
       const built = buildScenario(scenario);
-      const track = built.tracks.find((t) => t.imei === imei) || built.tracks[0];
-      const records = track.records.slice();
-      if (track.imei !== imei) {
-        log('warn', `note: scenario has no track for ${imei}; replaying ${track.imei}'s movement under this IMEI.`);
+      const selected = selectRecordsForImei(built, imei);
+      let records = selected.records;
+      if (liveTime) records = shiftRecordsToLiveTime(records);
+      if (!selected.matched) {
+        log('warn', `note: scenario has no track for ${imei}; replaying ${selected.replayedFrom}'s movement under this IMEI.`);
       }
 
       log('dim', `target    ${host}:${port}`);
       log('dim', `device    ${imei}  codec ${codec}`);
-      log('dim', `scenario  ${scenario}  (${records.length} records)`);
+      log('dim', `scenario  ${scenario}  (${records.length} records)  ${liveTime ? 'LIVE' : 'historical'}`);
       log('dim', '─'.repeat(60));
 
       const dev = new BufferedDevice({

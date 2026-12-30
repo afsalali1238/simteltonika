@@ -55,6 +55,8 @@ export {
   DEFAULT_SCENARIO,
   buildScenario,
   scenarioRecords,
+  selectRecordsForImei,
+  shiftRecordsToLiveTime,
   distanceMeters,
   PHASES,
 } from './scenarios.js';
@@ -74,3 +76,8 @@ export {
 
 // Demo device identities the built-in scenarios reference.
 export { DEMO_DEVICES, demoDeviceByImei } from './demo-devices.js';
+
+// Part C3/C4/C5 runners & fault generators.
+export { runFleet, buildContinuousRecords } from './fleet.js';
+export { runWeakNetworkStream } from './weak-network.js';
+export { makeBaselineRecord, buildBadDataFrames, runBadDataSuite } from './bad-data.js';

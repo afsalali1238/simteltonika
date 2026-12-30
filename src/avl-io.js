@@ -1,3 +1,4 @@
+
 // ─────────────────────────────────────────────────────────────────────────────
 // avl-io.js — the Teltonika AVL IO IDs this simulator emits.
 //
@@ -14,12 +15,12 @@
 //                                   NOT billable.
 //   449  Ignition-on counter      — may inform a display, never an invoice.
 //
-// ⚠ 200 is **Sleep Mode** on real firmware. An earlier version of this harness
+// ⚠ 200 is Sleep Mode on real firmware. An earlier version of this harness
 // used 200 as an "engine-on seconds" stand-in; that stand-in is retired and the
 // decoder refuses it. Anything reading 200 as engine hours is a bug.
 //
 // Which of these a given machine actually reports depends on its CAN program
-// (AVL 100). The decoder's behaviour does not change with the program number,
+// (AVL 100). The decoder's behaviour does not change with the program,
 // only the data does.
 // ─────────────────────────────────────────────────────────────────────────────
 export const IO = {
@@ -29,6 +30,16 @@ export const IO = {
 
   // ── CAN adapter (LV-CAN200 / ALL-CAN300 / CAN-CONTROL) ──
   CAN_PROGRAM_NUMBER: 100, // 4 bytes — which program the adapter is running
+
+  // Fuel and engine parameters.
+  // Values are raw unsigned integers. Apply the documented multiplier when
+  // converting them into display units.
+  FUEL_CONSUMED: 83, // 4 bytes, multiplier 0.1 — total fuel consumed, litres
+  FUEL_LEVEL_LITERS: 84, // 2 bytes, multiplier 0.1 — fuel level, litres
+  ENGINE_RPM: 85, // 2 bytes — engine revolutions per minute
+  FUEL_LEVEL_PERCENT: 89, // 1 byte — fuel level, percentage (0–100)
+  FUEL_RATE: 110, // 2 bytes, multiplier 0.1 — fuel rate, litres/hour
+
   ENGINE_WORKTIME_MIN: 102, // 4 bytes, MINUTES — billable (machine's hour-meter)
   ENGINE_WORKTIME_COUNTED_MIN: 103, // 4 bytes, MINUTES — tracker-counted, NOT billable
 
@@ -46,7 +57,7 @@ export const IO = {
   // "Green driving" / harsh-event detection — documented Teltonika standard
   // AVL IDs on accelerometer-equipped units (the FMC130 has one). Fired once,
   // on the record that captures the event; NOT decoded into canonical rows
-  // yet (same status as the power/tamper IDs above) — this is data-plane only
+  // yet (same status as the power/tamper IDs above) — it is data-plane only
   // until a rule/decoder consumes it.
   //
   // Confirmed against two independent Teltonika sources (wiki.teltonika-gps.com,
@@ -67,8 +78,7 @@ export const IO = {
   GSM_SIGNAL: 21, // 1 byte, 0-5 — signal strength bars
   GNSS_PDOP: 181, // 2 bytes, x0.1 — position dilution of precision
   GNSS_HDOP: 182, // 2 bytes, x0.1 — horizontal dilution of precision
-  SPEED: 24, // 2 bytes, km/h — the standalone speed IO element (in addition to
-  // the GPS block's own speed field; a real unit sends both, and they agree)
+  SPEED: 24, // 2 bytes, km/h — standalone speed IO element
   GSM_CELL_ID: 205, // 2 bytes — serving cell ID
   GSM_AREA_CODE: 206, // 2 bytes — location area code (LAC)
   ACTIVE_GSM_OPERATOR: 241, // 4 bytes — MCC+MNC of the serving network
@@ -76,17 +86,14 @@ export const IO = {
   BATTERY_CURRENT_MA: 68, // 2 bytes, mA — internal battery charge/discharge current (magnitude)
   TRIP_ODOMETER_M: 199, // 4 bytes, metres — resets each time the engine restarts a trip
   TOTAL_ODOMETER_M: 16, // 4 bytes, metres — lifetime distance, never resets
-  DIGITAL_INPUT_1: 1, // 1 byte — FMC130's datasheet lists Digital Input 1 as a
-  // documented ignition-detection source, so this mirrors the ignition signal
-  DIGITAL_INPUT_2: 2, // 1 byte — present, unwired in every scenario so far (0)
-  ANALOG_INPUT_1: 9, // 2 bytes, mV — present, unwired in every scenario so far (0)
-  DIGITAL_OUTPUT_1: 179, // 1 byte — present, never commanded in any scenario so far (0)
+  DIGITAL_INPUT_1: 1, // 1 byte — documented ignition-detection source
+  DIGITAL_INPUT_2: 2, // 1 byte — present, unwired in every scenario so far
+  ANALOG_INPUT_1: 9, // 2 bytes, mV — present, unwired in every scenario so far
+  DIGITAL_OUTPUT_1: 179, // 1 byte — present, never commanded in any scenario so far
   AXIS_X: 17, // 2 bytes, mG — accelerometer
   AXIS_Y: 18, // 2 bytes, mG — accelerometer
   AXIS_Z: 19, // 2 bytes, mG — accelerometer (gravity, ~1000mG when flat and still)
-  ICCID: 11, // 8 bytes — SIM identifier. Synthetic/deterministic per IMEI in
-  // this harness (there is no real SIM behind a simulated device); included
-  // because the field itself is a genuine permanent element on real firmware.
+  ICCID: 11, // 8 bytes — synthetic/deterministic SIM identifier
 
   // Deliberately NOT implemented, not gaps:
   //   AVL 12/13 (Fuel Used/Rate GPS) — GPS-speed-based fuel estimation makes

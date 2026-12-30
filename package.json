@@ -20,7 +20,10 @@
     "./scenarios": "./src/scenarios.js",
     "./imei": "./src/imei.js",
     "./avl-io": "./src/avl-io.js",
-    "./config": "./src/device-config.js"
+    "./config": "./src/device-config.js",
+    "./fleet": "./src/fleet.js",
+    "./weak-network": "./src/weak-network.js",
+    "./bad-data": "./src/bad-data.js"
   },
   "files": [
     "src",

@@ -29,10 +29,20 @@ import {
 } from '../device-config.js';
 import { BufferedDevice } from '../buffered-device.js';
 import { SimDevice } from '../device.js';
-import { buildScenario, SCENARIOS, SCENARIO_NAMES, scenarioRecords } from '../scenarios.js';
+import {
+  buildScenario,
+  SCENARIOS,
+  SCENARIO_NAMES,
+  scenarioRecords,
+  selectRecordsForImei,
+  shiftRecordsToLiveTime,
+} from '../scenarios.js';
 import { DEMO_DEVICES } from '../demo-devices.js';
-import { luhnValid } from '../imei.js';
+import { luhnValid, generateFleet } from '../imei.js';
 import { IO_NAME, TRACCAR_NAMED_PARAMS } from '../avl-io.js';
+import { runFleet, buildContinuousRecords } from '../fleet.js';
+import { runWeakNetworkStream } from '../weak-network.js';
+import { runBadDataSuite } from '../bad-data.js';
 
 const DEFAULT_CONF = 'device.conf';
 
@@ -194,8 +204,7 @@ error anywhere. Check the receiver is up and the port matches.
     dev.close();
     process.exit(1);
   }
-  console.log(`
-Handshake complete. The socket stays open on a real unit and records follow.
+  console.log(`\nHandshake complete. The socket stays open on a real unit and records follow.
 
     npx teltonika-sim stream
 `);
@@ -210,34 +219,83 @@ async function cmdStream(args) {
   const imei = cfg['device.imei'];
   const name = cfg['scenario'];
   const limit = args.records ? Number(args.records) : 0;
+  const liveTime = args['live-time'] === true || args['live-time'] === 'true';
 
   if (!SCENARIO_NAMES.includes(name)) {
     console.error(`unknown scenario \`${name}\`. Known: ${SCENARIO_NAMES.join(', ')}`);
     process.exit(2);
   }
 
-  // Take this device's track from the scenario, or the first track if the
-  // scenario doesn't feature this IMEI (a generated fleet member, say).
   const built = buildScenario(name);
-  const track = built.tracks.find((t) => t.imei === imei) || built.tracks[0];
-  let records = track.records.slice();
-  if (track.imei !== imei) {
+  const selected = selectRecordsForImei(built, imei);
+
+  if (!selected.matched) {
     console.error(
-      `note: scenario \`${name}\` has no track for ${imei}; replaying ${track.imei}'s ` +
-        `movement under this IMEI instead.\n`,
+      `note: scenario \`${name}\` has no track for ${imei}; replaying ` +
+        `${selected.replayedFrom}'s movement under this IMEI instead.\n`,
     );
   }
+
+  let records = selected.records;
   if (limit > 0) records = records.slice(0, limit);
+  if (liveTime) records = shiftRecordsToLiveTime(records);
+
+  const weakNetwork = args['weak-network'] === true || args['weak-network'] === 'true';
+  const dropProb = args['drop-prob'] !== undefined ? Number(args['drop-prob']) : 0.25;
+  const reconnectProb = args['reconnect-prob'] !== undefined ? Number(args['reconnect-prob']) : 0.5;
+  const seed = args.seed !== undefined ? String(args.seed) : 'weak-network';
 
   console.log(`
 ──────────────────────────────────────────────────────────────────────
-STAGE: normal operation
+STAGE: ${weakNetwork ? 'weak-network simulation' : 'normal operation'}
   device    ${imei}  codec ${cfg['device.codec']}
   target    ${host}:${port}
   scenario  ${name}  (${records.length} records, ${cfg['records.perPacket']}/packet)
   period    ${cfg['records.sendPeriodMs']} ms   buffering ${cfg['buffer.enabled'] ? 'on' : 'OFF'}
+  time      ${liveTime ? 'LIVE (starting now)' : 'historical scenario timestamps'}${weakNetwork ? `\n  network   weak (dropProb=${dropProb}, reconnectProb=${reconnectProb}, seed=${seed})` : ''}
 ──────────────────────────────────────────────────────────────────────
 `);
+
+  if (weakNetwork) {
+    const controller = new AbortController();
+    process.on('SIGINT', () => controller.abort());
+    const result = await runWeakNetworkStream({
+      host,
+      port,
+      imei,
+      codec: cfg['device.codec'],
+      records,
+      intervalMs: cfg['records.sendPeriodMs'],
+      perPacket: cfg['records.perPacket'],
+      bufferEnabled: cfg['buffer.enabled'],
+      maxRecords: cfg['buffer.maxRecords'],
+      dropProb,
+      reconnectProb,
+      seed,
+      signal: controller.signal,
+      onEvent: (e) => {
+        if (e.type === 'handshake-accepted') console.log(`  ↻ handshake accepted (0x01), backlog ${e.buffered}`);
+        else if (e.type === 'weak-drop') console.log(`  ✗ simulated link drop at tick ${e.index + 1}, backlog ${e.buffered}`);
+        else if (e.type === 'weak-reconnect') console.log(`  ↻ reconnected at tick ${e.index + 1}, flushing ${e.buffered}`);
+        else if (e.type === 'weak-reconnect-final') console.log(`  ↻ final reconnect, flushing ${e.buffered}`);
+        else if (e.type === 'acked') console.log(`  ← ACK ${e.count}   backlog ${e.buffered}`);
+        else if (e.type === 'link-down') console.log(`  ✗ link down, ${e.buffered} records buffered`);
+        else if (e.type === 'send-failed') console.log(`  ✗ send failed (${e.reason}), ${e.buffered} records buffered`);
+      },
+    });
+    if (!result.connectedInitially) {
+      console.error(`no connection or rejected handshake at ${host}:${port}`);
+      process.exit(1);
+    }
+    const s = result.stats;
+    console.log(`
+──────────────────────────────────────────────────────────────────────
+  queued ${s.queued}   sent ${s.sent}   acked ${s.acked}   still buffered ${result.pending}
+  simulated drops ${result.simulatedDrops}   link drops ${s.linkDrops}   reconnects ${s.connects - 1}
+──────────────────────────────────────────────────────────────────────
+`);
+    return;
+  }
 
   const dev = new BufferedDevice({
     host,
@@ -252,6 +310,8 @@ STAGE: normal operation
       else if (e.type === 'ack-mismatch')
         console.log(`  ← ACK ${e.ack} for ${e.sent} sent — MISMATCH, ${e.kept} kept for resend`);
       else if (e.type === 'link-down') console.log(`  ✗ link down, ${e.buffered} records buffered`);
+      else if (e.type === 'send-failed')
+        console.log(`  ✗ send failed (${e.reason}), ${e.buffered} records buffered`);
       else if (e.type === 'dropped-overflow')
         console.log(`  ! backlog hit ${e.cap}, dropped ${e.count} oldest`);
     },
@@ -276,7 +336,15 @@ STAGE: normal operation
   for (const rec of records) {
     if (stop) break;
     n++;
-    await dev.send([rec]);
+    dev.enqueue([rec]);
+    if (!dev.connected) {
+      if (await dev.connect()) {
+        console.log(`  ↻ reconnected (0x01) — flushing ${dev.pending} buffered record(s)`);
+      }
+    }
+    if (dev.connected) {
+      await dev.flush();
+    }
     if (n === 1 || n % 5 === 0 || n === records.length) {
       const eh = rec.io?.find?.((x) => x.id === 102);
       const ign = rec.io?.find?.((x) => x.id === 239);
@@ -284,10 +352,18 @@ STAGE: normal operation
         `  → record ${n}/${records.length}  ${new Date(rec.timestampMs).toISOString()}  ` +
           `${rec.gps.lat.toFixed(5)},${rec.gps.lon.toFixed(5)}` +
           (ign ? `  ign=${ign.value}` : '') +
-          (eh ? `  AVL102=${eh.value}min` : ''),
+          (eh ? `  AVL102=${eh.value}min` : '') +
+          (dev.pending > 0 ? `  [buffered=${dev.pending}]` : ''),
       );
     }
     if (cfg['records.sendPeriodMs'] > 0) await sleep(cfg['records.sendPeriodMs']);
+  }
+
+  if (!stop && dev.pending > 0 && !dev.connected) {
+    if (await dev.connect()) {
+      console.log(`  ↻ reconnected (0x01) — flushing ${dev.pending} buffered record(s)`);
+      await dev.flush();
+    }
   }
 
   const s = dev.stats;
@@ -301,6 +377,125 @@ acked == queued and backlog 0 means every record is durably stored server-side.
 Anything still buffered was never acknowledged, so the device would resend it.
 `);
   dev.close();
+}
+
+// ── fleet: concurrent multi-device simulation ────────────────────────────────
+async function cmdFleet(args) {
+  const cfg = loadOrDie(args);
+
+  const count = args.count === undefined ? 50 : Number(args.count);
+  const durationSec = args['duration-sec'] ? Number(args['duration-sec']) : 0;
+  const intervalMs = cfg['records.sendPeriodMs'];
+  let limit = args.records ? Number(args.records) : 0;
+  if (durationSec > 0 && intervalMs > 0 && limit === 0) {
+    limit = Math.max(1, Math.round((durationSec * 1000) / intervalMs));
+  }
+  const liveTime = args['live-time'] === true || args['live-time'] === 'true';
+
+  if (!Number.isInteger(count) || count < 1 || count > 500) {
+    console.error('Fleet count must be an integer between 1 and 500.');
+    process.exitCode = 2;
+    return;
+  }
+
+  const built = buildScenario(cfg.scenario);
+  if (!built.tracks.length || !built.tracks[0].records.length) {
+    console.error(`Scenario "${cfg.scenario}" has no records.`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const previewCount = buildContinuousRecords(built.tracks[0].records, {
+    targetCount: limit,
+    intervalMs,
+    liveTime,
+  }).length;
+
+  const serialBase =
+    args['serial-base'] === undefined ? undefined : Number(args['serial-base']);
+
+  console.log(`
+──────────────────────────────────────────────────────────────────────
+STAGE: concurrent fleet simulation
+  devices   ${count}
+  scenario  ${cfg.scenario}
+  records   ${previewCount} per device  (period ${intervalMs} ms)
+  target    ${cfg['server.host']}:${cfg['server.port']}
+  codec     ${cfg['device.codec']}
+  time      ${liveTime ? 'LIVE' : 'historical scenario timestamps'}
+──────────────────────────────────────────────────────────────────────
+`);
+
+  const controller = new AbortController();
+  const onInterrupt = () => {
+    console.log('\nStopping fleet transmission...');
+    controller.abort();
+  };
+  process.on('SIGINT', onInterrupt);
+
+  try {
+    console.log(`Connecting ${count} devices concurrently...`);
+    const res = await runFleet({
+      host: cfg['server.host'],
+      port: cfg['server.port'],
+      codec: cfg['device.codec'],
+      scenario: cfg.scenario,
+      count,
+      serialBase,
+      records: limit,
+      intervalMs,
+      perPacket: cfg['records.perPacket'],
+      bufferEnabled: cfg['buffer.enabled'],
+      maxRecords: cfg['buffer.maxRecords'],
+      liveTime,
+      signal: controller.signal,
+      onProgress: ({ index, total, totalAcked, expectedAcked }) => {
+        if (index === 0 || (index + 1) % 5 === 0 || index + 1 === total) {
+          console.log(
+            `  record ${index + 1}/${total} per device` +
+              ` | total ACKed ${totalAcked}/${expectedAcked}`,
+          );
+        }
+      },
+    });
+
+    console.log(`Handshakes accepted: ${res.accepted}/${count}`);
+    if (res.rejected > 0) {
+      console.error(
+        `${res.rejected} devices could not connect or were rejected. ` +
+          'Check that their IMEIs are registered on the receiver.',
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    console.log(`
+──────────────────────────────────────────────────────────────────────
+FLEET RESULTS
+  devices connected  ${res.accepted}
+  records per device ${res.recordsPerDevice}
+  total queued       ${res.queued}
+  total sent         ${res.sent}
+  total ACKed        ${res.acked}
+  total pending      ${res.pending}
+  link drops         ${res.linkDrops}
+  ACK mismatches     ${res.ackMismatches}
+  duration           ${(res.durationMs / 1000).toFixed(1)} s
+──────────────────────────────────────────────────────────────────────
+`);
+
+    if (res.passed) {
+      console.log('Fleet transmission check: PASS (all records acknowledged).');
+    } else {
+      console.error('Fleet transmission check: INCOMPLETE. Inspect the totals above.');
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(`Cannot run fleet: ${err.message}`);
+    process.exitCode = 2;
+  } finally {
+    process.off('SIGINT', onInterrupt);
+  }
 }
 
 // ── scenarios ────────────────────────────────────────────────────────────────
@@ -487,6 +682,32 @@ DRILL: ${name} — ${DRILLS[name].blurb}
   process.exit(ok ? 0 : 1);
 }
 
+// ── bad-data: malformed packet & duplicate-record test suite (Part C5) ──────
+async function cmdBadData(args) {
+  const cfg = loadOrDie(args);
+  const host = cfg['server.host'];
+  const port = cfg['server.port'];
+  const imei = cfg['device.imei'];
+  const timestampMs = args['live-time'] ? Date.now() : Date.parse('2025-09-01T12:00:00Z');
+
+  console.log(`
+──────────────────────────────────────────────────────────────────────
+STAGE: bad-data & duplicate-record test suite
+  device    ${imei}
+  target    ${host}:${port}
+  time      ${new Date(timestampMs).toISOString()}
+──────────────────────────────────────────────────────────────────────
+`);
+
+  const report = await runBadDataSuite({ host, port, imei, timestampMs });
+  for (const r of report.malformed) {
+    console.log(`  [${r.name}] ${r.description}`);
+    console.log(`    bytes=${r.bytesSent}  outcome=${r.outcome}  acks=${JSON.stringify(r.acks)}`);
+  }
+  console.log(`\n  [canary-valid] bytes=${report.canary.bytesSent}  outcome=${report.canary.outcome}  acks=${JSON.stringify(report.canary.acks)}`);
+  console.log(`  [duplicate-2x] transmissions=${report.duplicate.transmissions}  outcome=${report.duplicate.outcome}  acks=${JSON.stringify(report.duplicate.acks)}\n`);
+}
+
 // ── help ─────────────────────────────────────────────────────────────────────
 function cmdHelp() {
   console.log(`
@@ -496,8 +717,10 @@ Codec 8 / 8E wire protocol over TCP.
   npx teltonika-sim init         write a starter device.conf
   npx teltonika-sim config       show the resolved profile + Configurator params
   npx teltonika-sim provision    the IMEI to register on your server, and how
+  npx teltonika-sim fleet        run 50 or 500 simulated devices concurrently
   npx teltonika-sim connect      IMEI handshake only — verify 0x01 before streaming
   npx teltonika-sim stream       send records, print ACKs and the backlog
+  npx teltonika-sim bad-data     send malformed packets and duplicate records
   npx teltonika-sim drill <name> reproduce a real-world fault
   npx teltonika-sim scenarios    list the built-in movement stories
   npx teltonika-sim compare      send the same bytes to Traccar AND our ingest,
@@ -507,7 +730,12 @@ Codec 8 / 8E wire protocol over TCP.
 
 Flags override device.conf without editing it:
   --config <path>  --host  --port  --imei  --codec  --scenario
-  --interval <ms>  --per-packet <n>  --records <n>
+  --interval <ms>  --per-packet <n>  --records <n>  --duration-sec <n>
+  --live-time      shift scenario timestamps to start at current time
+  --weak-network   randomly drop/reconnect TCP link during stream
+  --drop-prob <p>  --reconnect-prob <p>  --seed <str>
+  --count <n>      number of fleet devices (1–500, default 50)
+  --serial-base <n> first generated IMEI serial
 
 Run them in order the first time. Every stage fails differently, and knowing
 WHICH stage failed is most of debugging a real install.
@@ -524,6 +752,8 @@ const COMMANDS = {
   provision: cmdProvision,
   connect: cmdConnect,
   stream: cmdStream,
+  fleet: cmdFleet,
+  'bad-data': cmdBadData,
   scenarios: cmdScenarios,
   drill: cmdDrill,
   // compare has its own flag vocabulary (two hosts, two APIs, credentials), so
